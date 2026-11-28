@@ -5,81 +5,93 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const runCmd = promisify(execFile)
+const execFileAsync = promisify(execFile)
 
-const lib = await import('@xbibzlibrary/whatsbibz')
-const makeWASocket = lib.default || lib.makeWASocket
+const whatsbibz = await import('@xbibzlibrary/whatsbibz')
+const createSocket = whatsbibz.default || whatsbibz.makeWASocket
 const {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
   downloadVideoForSoundSticker,
   sendVideoAsSoundSticker
-} = lib
+} = whatsbibz
 
-const log = pino({ level: process.env.LOG_LEVEL || 'info' })
-const STICKER_COMMANDS = new Set(['!sticker', '!stikeraudio', '!va'])
-const TARGET_SECONDS = 5
-const TARGET_FPS = 24
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' })
 
-function readMessageText(msg) {
-  const content = msg?.message
-  if (!content) return ''
+const CONFIG = {
+  authDir: 'auth',
+  commands: new Set(['!sticker', '!stikeraudio', '!va']),
+  durationSec: 5,
+  fps: 24,
+  reconnectDelayMs: 3000
+}
+
+function getIncomingText(message) {
+  const payload = message?.message
+  if (!payload) return ''
   return (
-    content.conversation ||
-    content.extendedTextMessage?.text ||
-    content.videoMessage?.caption ||
-    content.imageMessage?.caption ||
+    payload.conversation ||
+    payload.extendedTextMessage?.text ||
+    payload.videoMessage?.caption ||
+    payload.imageMessage?.caption ||
     ''
   ).trim()
 }
 
-function findVideoMessage(msg) {
-  const content = msg?.message
-  if (!content) return null
+function resolveVideoSource(message) {
+  const payload = message?.message
+  if (!payload) return null
 
-  if (content.videoMessage) {
+  if (payload.videoMessage) {
     return {
-      key: msg.key,
-      message: { videoMessage: content.videoMessage }
+      key: message.key,
+      message: { videoMessage: payload.videoMessage }
     }
   }
 
-  const quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
-  if (quotedMsg?.videoMessage) {
-    const ctx = content.extendedTextMessage.contextInfo
+  const context = payload.extendedTextMessage?.contextInfo
+  if (context?.quotedMessage?.videoMessage) {
     return {
       key: {
-        remoteJid: msg.key.remoteJid,
+        remoteJid: message.key.remoteJid,
         fromMe: false,
-        id: ctx.stanzaId,
-        participant: ctx.participant
+        id: context.stanzaId,
+        participant: context.participant
       },
-      message: { videoMessage: quotedMsg.videoMessage }
+      message: { videoMessage: context.quotedMessage.videoMessage }
     }
   }
 
   return null
 }
 
-function cleanJid(jid = '') {
+function stripDeviceSuffix(jid = '') {
   return jid.replace(/:\d+@/, '@').toLowerCase()
 }
 
-function isBotOwnChat(sock, msg) {
-  const chatJid = cleanJid(msg.key?.remoteJid || '')
-  const botJid = sock.user?.id ? cleanJid(sock.user.id) : ''
-  const botLid = sock.user?.lid ? cleanJid(sock.user.lid) : ''
-  return Boolean(chatJid && (chatJid === botJid || (botLid && chatJid === botLid)))
+function isDesignatedSelfChat(sock, message) {
+  const chatJid = stripDeviceSuffix(message.key?.remoteJid || '')
+  const selfJid = sock.user?.id ? stripDeviceSuffix(sock.user.id) : ''
+  const selfLid = sock.user?.lid ? stripDeviceSuffix(sock.user.lid) : ''
+  return Boolean(chatJid && (chatJid === selfJid || (selfLid && chatJid === selfLid)))
 }
 
-async function checkAudioStream(videoBuffer) {
-  const tempFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'audio-check-'))
-  const filePath = path.join(tempFolder, 'source.mp4')
+async function createTempWorkspace(prefix) {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix))
+}
+
+async function cleanupWorkspace(folderPath) {
+  await fs.rm(folderPath, { recursive: true, force: true }).catch(() => {})
+}
+
+async function verifyAudioTrack(videoBuffer) {
+  const workspace = await createTempWorkspace('wa-probe-')
+  const tempVideo = path.join(workspace, 'probe.mp4')
 
   try {
-    await fs.writeFile(filePath, videoBuffer)
-    const { stdout } = await runCmd('ffprobe', [
+    await fs.writeFile(tempVideo, videoBuffer)
+    const { stdout } = await execFileAsync('ffprobe', [
       '-v',
       'error',
       '-select_streams',
@@ -88,37 +100,37 @@ async function checkAudioStream(videoBuffer) {
       'stream=codec_type',
       '-of',
       'csv=p=0',
-      filePath
+      tempVideo
     ])
 
-    const hasAudioTrack = stdout
+    const hasAudio = stdout
       .split(/\r?\n/)
-      .map((line) => line.trim())
+      .map((item) => item.trim())
       .includes('audio')
 
-    if (!hasAudioTrack) {
-      throw new Error('Video wajib memiliki audio')
+    if (!hasAudio) {
+      throw new Error('Video tidak memiliki track audio. Kirim video yang bersuara.')
     }
   } finally {
-    await fs.rm(tempFolder, { recursive: true, force: true }).catch(() => {})
+    await cleanupWorkspace(workspace)
   }
 }
 
-async function render5sAudioClip(videoBuffer) {
-  const tempFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'clip-5s-'))
-  const inputFile = path.join(tempFolder, 'input.mp4')
-  const outputFile = path.join(tempFolder, 'output.mp4')
+async function transcodeSoundClip(videoBuffer) {
+  const workspace = await createTempWorkspace('wa-encode-')
+  const inputPath = path.join(workspace, 'raw.mp4')
+  const outputPath = path.join(workspace, 'sound-5s.mp4')
 
   try {
-    await fs.writeFile(inputFile, videoBuffer)
-    await runCmd('ffmpeg', [
+    await fs.writeFile(inputPath, videoBuffer)
+    await execFileAsync('ffmpeg', [
       '-y',
       '-i',
-      inputFile,
+      inputPath,
       '-t',
-      String(TARGET_SECONDS),
+      String(CONFIG.durationSec),
       '-r',
-      String(TARGET_FPS),
+      String(CONFIG.fps),
       '-c:v',
       'libx264',
       '-preset',
@@ -131,16 +143,142 @@ async function render5sAudioClip(videoBuffer) {
       '128k',
       '-movflags',
       '+faststart',
-      outputFile
+      outputPath
     ])
 
-    return await fs.readFile(outputFile)
+    return await fs.readFile(outputPath)
   } finally {
-    await fs.rm(tempFolder, { recursive: true, force: true }).catch(() => {})
+    await cleanupWorkspace(workspace)
   }
 }
 
-async function fetchVideoBuffer(sock, videoPayload) {
+async function downloadVideoBuffer(sock, videoSource) {
   if (typeof downloadVideoForSoundSticker === 'function') {
-    const result = await downloadVideoForSoundSticker(videoPayload, 'buffer', {}, log)
-    if (Buffer.isBuffer(result) && result.length >
+    const bufferFromHelper = await downloadVideoForSoundSticker(videoSource, 'buffer', {}, logger)
+    if (Buffer.isBuffer(bufferFromHelper) && bufferFromHelper.length > 0) {
+      return bufferFromHelper
+    }
+  }
+
+  const bufferFromDefault = await downloadMediaMessage(
+    videoSource,
+    'buffer',
+    {},
+    { logger, reuploadRequest: sock.updateMediaMessage }
+  )
+
+  if (!Buffer.isBuffer(bufferFromDefault) || bufferFromDefault.length === 0) {
+    throw new Error('Gagal mengunduh media video dari WhatsApp')
+  }
+
+  return bufferFromDefault
+}
+
+async function handleSoundStickerCommand(sock, chatJid, msg) {
+  const videoSource = resolveVideoSource(msg)
+  if (!videoSource) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Balas video atau kirim video dengan caption !sticker, !stikeraudio, atau !va.' },
+      { quoted: msg }
+    )
+    return
+  }
+
+  await sock.sendMessage(chatJid, { text: 'Sedang membuat sticker…' }, { quoted: msg })
+
+  try {
+    const rawVideo = await downloadVideoBuffer(sock, videoSource)
+    await verifyAudioTrack(rawVideo)
+    const processedClip = await transcodeSoundClip(rawVideo)
+
+    if (typeof sendVideoAsSoundSticker !== 'function') {
+      throw new Error('Fungsi sendVideoAsSoundSticker tidak ditemukan pada library')
+    }
+
+    await sendVideoAsSoundSticker(sock, chatJid, processedClip, {
+      quoted: msg,
+      duration: CONFIG.durationSec,
+      maxDuration: CONFIG.durationSec,
+      fps: CONFIG.fps,
+      withAudio: true
+    })
+  } catch (error) {
+    logger.error({ error }, 'Gagal memproses sound sticker')
+    await sock.sendMessage(
+      chatJid,
+      { text: `Gagal membuat sticker: ${error?.message || 'terjadi kesalahan saat memproses media'}` },
+      { quoted: msg }
+    )
+  }
+}
+
+async function startSoundStickerBot() {
+  const { state, saveCreds } = await useMultiFileAuthState(CONFIG.authDir)
+
+  const sock = createSocket({
+    auth: state,
+    logger,
+    autoFollowChannel: false,
+    printQRInTerminal: false
+  })
+
+  let pairingCodeSent = false
+
+  sock.ev.on('creds.update', saveCreds)
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    const cleanPhone = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
+
+    if (qr && !sock.authState?.creds?.registered && !pairingCodeSent) {
+      if (!cleanPhone) {
+        logger.warn('Variabel BOT_NUMBER belum diisi di environment variables')
+      } else {
+        pairingCodeSent = true
+        const rawCode = await sock.requestPairingCode(cleanPhone)
+        const formattedCode = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode
+        process.stdout.write(
+          `\n====================================\nKODE PAIRING WA: ${formattedCode}\n====================================\n`
+        )
+      }
+    }
+
+    if (connection === 'close') {
+      pairingCodeSent = false
+      const statusCode = lastDisconnect?.error?.output?.statusCode
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut
+      logger.warn({ statusCode, shouldReconnect }, 'Koneksi WhatsApp terputus')
+      if (shouldReconnect) {
+        setTimeout(() => startSoundStickerBot(), CONFIG.reconnectDelayMs)
+      }
+    } else if (connection === 'open') {
+      pairingCodeSent = false
+      logger.info('Bot sound sticker siap digunakan')
+    }
+  })
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return
+
+    for (const msg of messages) {
+      if (!msg?.message) continue
+      const chatJid = msg.key?.remoteJid
+      if (!chatJid || chatJid === 'status@broadcast') continue
+
+      if (msg.key.fromMe && !isDesignatedSelfChat(sock, msg)) continue
+
+      const command = getIncomingText(msg).toLowerCase()
+
+      if (command === '!ping') {
+        await sock.sendMessage(chatJid, { text: 'pong' }, { quoted: msg })
+        continue
+      }
+
+      if (CONFIG.commands.has(command)) {
+        await handleSoundStickerCommand(sock, chatJid, msg)
+      }
+    }
+  })
+}
+
+startSoundStickerBot()
