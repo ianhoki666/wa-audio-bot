@@ -7,6 +7,18 @@ import path from 'node:path'
 
 const execFileAsync = promisify(execFile)
 
+// Meredam blok escape code ANSI (\u001b[47m...) berulang yang dicetak library ke stdout
+const rawStdoutWrite = process.stdout.write.bind(process.stdout)
+process.stdout.write = (chunk, encoding, cb) => {
+  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+  const ansiCount = (text.match(/\u001b\[[0-9;]*m/g) || []).length
+  if (ansiCount > 15 && !text.includes('KODE PAIRING WA')) {
+    if (typeof cb === 'function') cb()
+    return true
+  }
+  return rawStdoutWrite(chunk, encoding, cb)
+}
+
 const whatsbibz = await import('@xbibzlibrary/whatsbibz')
 const createSocket = whatsbibz.default || whatsbibz.makeWASocket
 const {
@@ -213,38 +225,60 @@ async function handleSoundStickerCommand(sock, chatJid, msg) {
   }
 }
 
+async function requestPairingIfNeeded(sock) {
+  const cleanPhone = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
+  if (!cleanPhone) {
+    logger.warn('Variabel BOT_NUMBER belum diisi di environment variables Railway')
+    return
+  }
+  if (sock.authState?.creds?.registered) {
+    return
+  }
+  if (typeof sock.requestPairingCode !== 'function') {
+    logger.error('sock.requestPairingCode tidak tersedia pada versi library ini')
+    return
+  }
+
+  try {
+    const rawCode = await sock.requestPairingCode(cleanPhone)
+    const formattedCode = String(rawCode || '')
+      .replace(/[^A-Za-z0-9]/g, '')
+      .match(/.{1,4}/g)
+      ?.join('-') || rawCode
+    rawStdoutWrite(`\n*** KODE PAIRING WA: ${formattedCode} ***\n\n`)
+  } catch (err) {
+    logger.error({ err }, 'Gagal meminta kode pairing WhatsApp')
+  }
+}
+
 async function startSoundStickerBot() {
   const { state, saveCreds } = await useMultiFileAuthState(CONFIG.authDir)
 
   const sock = createSocket({
     auth: state,
-    logger,
+    logger: pino({ level: 'silent' }),
     autoFollowChannel: false,
     printQRInTerminal: false
   })
 
-  let pairingCodeSent = false
+  let pairingTimer = null
 
   sock.ev.on('creds.update', saveCreds)
 
-  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    const cleanPhone = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
+  if (!state?.creds?.registered) {
+    pairingTimer = setTimeout(() => {
+      requestPairingIfNeeded(sock)
+    }, 2500)
+  }
 
-    if (qr && !sock.authState?.creds?.registered && !pairingCodeSent) {
-      if (!cleanPhone) {
-        logger.warn('Variabel BOT_NUMBER belum diisi di environment variables')
-      } else {
-        pairingCodeSent = true
-        const rawCode = await sock.requestPairingCode(cleanPhone)
-        const formattedCode = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode
-        process.stdout.write(
-          `\n====================================\nKODE PAIRING WA: ${formattedCode}\n====================================\n`
-        )
-      }
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !sock.authState?.creds?.registered) {
+      if (pairingTimer) clearTimeout(pairingTimer)
+      await requestPairingIfNeeded(sock)
     }
 
     if (connection === 'close') {
-      pairingCodeSent = false
+      if (pairingTimer) clearTimeout(pairingTimer)
       const statusCode = lastDisconnect?.error?.output?.statusCode
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut
       logger.warn({ statusCode, shouldReconnect }, 'Koneksi WhatsApp terputus')
@@ -252,8 +286,8 @@ async function startSoundStickerBot() {
         setTimeout(() => startSoundStickerBot(), CONFIG.reconnectDelayMs)
       }
     } else if (connection === 'open') {
-      pairingCodeSent = false
-      logger.info('Bot sound sticker siap digunakan')
+      if (pairingTimer) clearTimeout(pairingTimer)
+      logger.info('Bot sound sticker aktif dan terhubung ke WhatsApp')
     }
   })
 
