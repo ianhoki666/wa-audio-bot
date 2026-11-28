@@ -5,46 +5,49 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const execFileAsync = promisify(execFile)
+const runCmd = promisify(execFile)
 
-const whatsbibzMod = await import('@xbibzlibrary/whatsbibz')
-const makeWASocket = whatsbibzMod.default || whatsbibzMod.makeWASocket
+const lib = await import('@xbibzlibrary/whatsbibz')
+const makeWASocket = lib.default || lib.makeWASocket
 const {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
   downloadVideoForSoundSticker,
   sendVideoAsSoundSticker
-} = whatsbibzMod
+} = lib
 
-const logger = pino({ level: process.env.LOG_LEVEL || 'info' })
+const log = pino({ level: process.env.LOG_LEVEL || 'info' })
+const STICKER_COMMANDS = new Set(['!sticker', '!stikeraudio', '!va'])
+const TARGET_SECONDS = 5
+const TARGET_FPS = 24
 
-function extractText(msg) {
-  const m = msg?.message
-  if (!m) return ''
+function readMessageText(msg) {
+  const content = msg?.message
+  if (!content) return ''
   return (
-    m.conversation ||
-    m.extendedTextMessage?.text ||
-    m.videoMessage?.caption ||
-    m.imageMessage?.caption ||
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.videoMessage?.caption ||
+    content.imageMessage?.caption ||
     ''
   ).trim()
 }
 
-function getQuotedOrDirectVideo(msg) {
-  const m = msg?.message
-  if (!m) return null
+function findVideoMessage(msg) {
+  const content = msg?.message
+  if (!content) return null
 
-  if (m.videoMessage) {
+  if (content.videoMessage) {
     return {
       key: msg.key,
-      message: { videoMessage: m.videoMessage }
+      message: { videoMessage: content.videoMessage }
     }
   }
 
-  const quoted = m.extendedTextMessage?.contextInfo?.quotedMessage
-  if (quoted?.videoMessage) {
-    const ctx = m.extendedTextMessage.contextInfo
+  const quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
+  if (quotedMsg?.videoMessage) {
+    const ctx = content.extendedTextMessage.contextInfo
     return {
       key: {
         remoteJid: msg.key.remoteJid,
@@ -52,32 +55,31 @@ function getQuotedOrDirectVideo(msg) {
         id: ctx.stanzaId,
         participant: ctx.participant
       },
-      message: { videoMessage: quoted.videoMessage }
+      message: { videoMessage: quotedMsg.videoMessage }
     }
   }
 
   return null
 }
 
-function normalizeJid(jid = '') {
+function cleanJid(jid = '') {
   return jid.replace(/:\d+@/, '@').toLowerCase()
 }
 
-function isSelfChat(sock, msg) {
-  const remoteJid = normalizeJid(msg.key?.remoteJid || '')
-  const ownJid = sock.user?.id ? normalizeJid(sock.user.id) : ''
-  const ownLid = sock.user?.lid ? normalizeJid(sock.user.lid) : ''
-  return Boolean(remoteJid && (remoteJid === ownJid || (ownLid && remoteJid === ownLid)))
+function isBotOwnChat(sock, msg) {
+  const chatJid = cleanJid(msg.key?.remoteJid || '')
+  const botJid = sock.user?.id ? cleanJid(sock.user.id) : ''
+  const botLid = sock.user?.lid ? cleanJid(sock.user.lid) : ''
+  return Boolean(chatJid && (chatJid === botJid || (botLid && chatJid === botLid)))
 }
 
-async function ensureVideoHasAudio(inputBuffer) {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-snd-'))
-  const inputPath = path.join(tmpDir, 'input.mp4')
+async function checkAudioStream(videoBuffer) {
+  const tempFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'audio-check-'))
+  const filePath = path.join(tempFolder, 'source.mp4')
 
   try {
-    await fs.writeFile(inputPath, inputBuffer)
-
-    const { stdout } = await execFileAsync('ffprobe', [
+    await fs.writeFile(filePath, videoBuffer)
+    const { stdout } = await runCmd('ffprobe', [
       '-v',
       'error',
       '-select_streams',
@@ -86,38 +88,37 @@ async function ensureVideoHasAudio(inputBuffer) {
       'stream=codec_type',
       '-of',
       'csv=p=0',
-      inputPath
+      filePath
     ])
 
-    const hasAudio = stdout
+    const hasAudioTrack = stdout
       .split(/\r?\n/)
-      .map((s) => s.trim())
-      .some((s) => s === 'audio')
+      .map((line) => line.trim())
+      .includes('audio')
 
-    if (!hasAudio) {
-      throw new Error('Video tidak memiliki audio (wajib ada audio)')
+    if (!hasAudioTrack) {
+      throw new Error('Video wajib memiliki audio')
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    await fs.rm(tempFolder, { recursive: true, force: true }).catch(() => {})
   }
 }
 
-async function trimVideoTo5sWithAudio(inputBuffer) {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-trim-'))
-  const inPath = path.join(tmpDir, 'in.mp4')
-  const outPath = path.join(tmpDir, 'out.mp4')
+async function render5sAudioClip(videoBuffer) {
+  const tempFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'clip-5s-'))
+  const inputFile = path.join(tempFolder, 'input.mp4')
+  const outputFile = path.join(tempFolder, 'output.mp4')
 
   try {
-    await fs.writeFile(inPath, inputBuffer)
-
-    await execFileAsync('ffmpeg', [
+    await fs.writeFile(inputFile, videoBuffer)
+    await runCmd('ffmpeg', [
       '-y',
       '-i',
-      inPath,
+      inputFile,
       '-t',
-      '5',
+      String(TARGET_SECONDS),
       '-r',
-      '24',
+      String(TARGET_FPS),
       '-c:v',
       'libx264',
       '-preset',
@@ -130,48 +131,75 @@ async function trimVideoTo5sWithAudio(inputBuffer) {
       '128k',
       '-movflags',
       '+faststart',
-      outPath
+      outputFile
     ])
 
-    return await fs.readFile(outPath)
+    return await fs.readFile(outputFile)
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    await fs.rm(tempFolder, { recursive: true, force: true }).catch(() => {})
   }
 }
 
-async function startBot() {
+async function fetchVideoBuffer(sock, videoPayload) {
+  if (typeof downloadVideoForSoundSticker === 'function') {
+    const result = await downloadVideoForSoundSticker(videoPayload, 'buffer', {}, log)
+    if (Buffer.isBuffer(result) && result.length > 0) {
+      return result
+    }
+  }
+
+  const fallback = await downloadMediaMessage(
+    videoPayload,
+    'buffer',
+    {},
+    { logger: log, reuploadRequest: sock.updateMediaMessage }
+  )
+
+  if (!Buffer.isBuffer(fallback) || fallback.length === 0) {
+    throw new Error('Gagal mengunduh file video')
+  }
+
+  return fallback
+}
+
+async function runBot() {
   const { state, saveCreds } = await useMultiFileAuthState('auth')
 
   const sock = makeWASocket({
     auth: state,
-    logger,
+    logger: log,
     autoFollowChannel: false,
     printQRInTerminal: false
   })
 
+  let pairingRequested = false
+
   sock.ev.on('creds.update', saveCreds)
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    const phoneNumber = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
+    const botNumber = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
 
-    if (qr && !sock.authState?.creds?.registered) {
-      if (!phoneNumber) {
-        logger.warn('BOT_NUMBER belum diatur di environment variables untuk pairing code')
+    if (qr && !sock.authState?.creds?.registered && !pairingRequested) {
+      if (!botNumber) {
+        log.warn('Isi BOT_NUMBER di environment variables untuk meminta kode pairing')
       } else {
-        const code = await sock.requestPairingCode(phoneNumber)
+        pairingRequested = true
+        const code = await sock.requestPairingCode(botNumber)
         console.log(`\n=== KODE PAIRING WA: ${code} ===\n`)
       }
     }
 
     if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut
-      logger.warn({ statusCode, shouldReconnect }, 'Koneksi WhatsApp tertutup')
-      if (shouldReconnect) {
-        setTimeout(() => startBot(), 3000)
+      pairingRequested = false
+      const code = lastDisconnect?.error?.output?.statusCode
+      const canReconnect = code !== DisconnectReason.loggedOut
+      log.warn({ code, canReconnect }, 'Koneksi terputus')
+      if (canReconnect) {
+        setTimeout(() => runBot(), 3000)
       }
     } else if (connection === 'open') {
-      logger.info('Bot WhatsApp terhubung')
+      pairingRequested = false
+      log.info('Bot aktif dan terhubung ke WhatsApp')
     }
   })
 
@@ -180,77 +208,58 @@ async function startBot() {
 
     for (const msg of messages) {
       if (!msg?.message) continue
-      const jid = msg.key?.remoteJid
-      if (!jid || jid === 'status@broadcast') continue
+      const chatId = msg.key?.remoteJid
+      if (!chatId || chatId === 'status@broadcast') continue
 
-      if (msg.key.fromMe && !isSelfChat(sock, msg)) continue
+      if (msg.key.fromMe && !isBotOwnChat(sock, msg)) continue
 
-      const text = extractText(msg)
-      const lower = text.toLowerCase()
+      const cmd = readMessageText(msg).toLowerCase()
 
-      if (lower === '!ping') {
-        await sock.sendMessage(jid, { text: 'pong' }, { quoted: msg })
+      if (cmd === '!ping') {
+        await sock.sendMessage(chatId, { text: 'pong' }, { quoted: msg })
         continue
       }
 
-      if (lower === '!sticker' || lower === '!stikeraudio' || lower === '!va') {
-        const targetVideo = getQuotedOrDirectVideo(msg)
-        if (!targetVideo) {
-          await sock.sendMessage(
-            jid,
-            { text: 'Kirim video dengan caption perintah atau reply video yang ingin dijadikan sticker.' },
-            { quoted: msg }
-          )
-          continue
+      if (!STICKER_COMMANDS.has(cmd)) continue
+
+      const targetVideo = findVideoMessage(msg)
+      if (!targetVideo) {
+        await sock.sendMessage(
+          chatId,
+          { text: 'Kirim video dengan caption perintah atau reply video untuk membuat sound sticker.' },
+          { quoted: msg }
+        )
+        continue
+      }
+
+      await sock.sendMessage(chatId, { text: 'Sedang membuat sticker…' }, { quoted: msg })
+
+      try {
+        const sourceBuffer = await fetchVideoBuffer(sock, targetVideo)
+        await checkAudioStream(sourceBuffer)
+        const clippedBuffer = await render5sAudioClip(sourceBuffer)
+
+        if (typeof sendVideoAsSoundSticker !== 'function') {
+          throw new Error('Fungsi sendVideoAsSoundSticker tidak tersedia pada library')
         }
 
-        await sock.sendMessage(jid, { text: 'Sedang membuat sticker…' }, { quoted: msg })
-
-        try {
-          let rawBuffer = null
-
-          if (typeof downloadVideoForSoundSticker === 'function') {
-            rawBuffer = await downloadVideoForSoundSticker(targetVideo, 'buffer', {}, logger)
-          }
-
-          if (!rawBuffer) {
-            rawBuffer = await downloadMediaMessage(
-              targetVideo,
-              'buffer',
-              {},
-              { logger, reuploadRequest: sock.updateMediaMessage }
-            )
-          }
-
-          if (!rawBuffer || !Buffer.isBuffer(rawBuffer) || rawBuffer.length === 0) {
-            throw new Error('Gagal mengunduh media video')
-          }
-
-          await ensureVideoHasAudio(rawBuffer)
-          const clip5sBuffer = await trimVideoTo5sWithAudio(rawBuffer)
-
-          if (typeof sendVideoAsSoundSticker !== 'function') {
-            throw new Error('Fungsi sendVideoAsSoundSticker tidak ditemukan di @xbibzlibrary/whatsbibz')
-          }
-
-          await sendVideoAsSoundSticker(sock, jid, clip5sBuffer, {
-            quoted: msg,
-            duration: 5,
-            maxDuration: 5,
-            fps: 24,
-            withAudio: true
-          })
-        } catch (err) {
-          logger.error({ err }, 'Gagal membuat sound sticker')
-          await sock.sendMessage(
-            jid,
-            { text: `Gagal membuat sticker: ${err?.message || 'terjadi kesalahan saat memproses video/audio'}` },
-            { quoted: msg }
-          )
-        }
+        await sendVideoAsSoundSticker(sock, chatId, clippedBuffer, {
+          quoted: msg,
+          duration: TARGET_SECONDS,
+          maxDuration: TARGET_SECONDS,
+          fps: TARGET_FPS,
+          withAudio: true
+        })
+      } catch (err) {
+        log.error({ err }, 'Proses sound sticker gagal')
+        await sock.sendMessage(
+          chatId,
+          { text: `Gagal membuat sticker: ${err?.message || 'kesalahan saat memproses video/audio'}` },
+          { quoted: msg }
+        )
       }
     }
   })
 }
 
-startBot()
+runBot()
