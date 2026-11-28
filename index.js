@@ -1,5 +1,4 @@
 import pino from 'pino'
-import qrcode from 'qrcode'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import fs from 'node:fs/promises'
@@ -155,11 +154,13 @@ async function startBot() {
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     const phoneNumber = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
 
-    if (qr && phoneNumber && !sock.authState?.creds?.registered) {
-      const code = await sock.requestPairingCode(phoneNumber)
-      console.log(`\n=== KODE PAIRING WA: ${code} ===\n`)
-    } else if (qr) {
-      console.log(await qrcode.toString(qr, { type: 'terminal', small: true }))
+    if (qr && !sock.authState?.creds?.registered) {
+      if (!phoneNumber) {
+        logger.warn('BOT_NUMBER belum diatur di environment variables untuk pairing code')
+      } else {
+        const code = await sock.requestPairingCode(phoneNumber)
+        console.log(`\n=== KODE PAIRING WA: ${code} ===\n`)
+      }
     }
 
     if (connection === 'close') {
