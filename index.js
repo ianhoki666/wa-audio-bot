@@ -1,159 +1,251 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadContentFromMessage } = require('@whiskeysockets/baileys');
-const pino = require('pino');
-const ffmpeg = require('fluent-ffmpeg');
-const fs = require('fs');
-const path = require('path');
+import pino from 'pino'
+import qrcode from 'qrcode'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
-const BOT_NUMBER = '628566225166';
+const execFileAsync = promisify(execFile)
 
-function toOpusBuffer(inputPath) {
-    const tempPath = path.join('/tmp', `voice_${Date.now()}.ogg`);
-    return new Promise((resolve, reject) => {
-        ffmpeg(inputPath)
-            .audioCodec('libopus')
-            .format('ogg')
-            .on('end', () => {
-                const buf = fs.readFileSync(tempPath);
-                fs.unlinkSync(tempPath);
-                resolve(buf);
-            })
-            .on('error', (err) => {
-                if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-                reject(err);
-            })
-            .save(tempPath);
-    });
+const whatsbibzMod = await import('@xbibzlibrary/whatsbibz')
+const makeWASocket = whatsbibzMod.default || whatsbibzMod.makeWASocket
+const {
+  useMultiFileAuthState,
+  DisconnectReason,
+  downloadMediaMessage,
+  downloadVideoForSoundSticker,
+  sendVideoAsSoundSticker
+} = whatsbibzMod
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' })
+
+function extractText(msg) {
+  const m = msg?.message
+  if (!m) return ''
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.videoMessage?.caption ||
+    m.imageMessage?.caption ||
+    ''
+  ).trim()
 }
 
-// Membuat klip video pendek ber-audio (tampil kotak media + ikon speaker di WA)
-function toVideoClipBuffer(inputPath, durationSec = 5) {
-    const tempPath = path.join('/tmp', `clip_${Date.now()}.mp4`);
-    return new Promise((resolve, reject) => {
-        ffmpeg(inputPath)
-            .duration(durationSec)
-            .videoCodec('libx264')
-            .audioCodec('aac')
-            .outputOptions([
-                '-pix_fmt yuv420p',
-                '-vf scale=480:480:force_original_aspect_ratio=decrease,pad=480:480:(ow-iw)/2:(oh-ih)/2:black',
-                '-movflags +faststart'
-            ])
-            .format('mp4')
-            .on('end', () => {
-                const buf = fs.readFileSync(tempPath);
-                fs.unlinkSync(tempPath);
-                resolve(buf);
-            })
-            .on('error', (err) => {
-                if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-                reject(err);
-            })
-            .save(tempPath);
-    });
-}
+function getQuotedOrDirectVideo(msg) {
+  const m = msg?.message
+  if (!m) return null
 
-async function streamToBuffer(stream) {
-    const chunks = [];
-    for await (const chunk of stream) {
-        chunks.push(chunk);
+  if (m.videoMessage) {
+    return {
+      key: msg.key,
+      message: { videoMessage: m.videoMessage }
     }
-    return Buffer.concat(chunks);
+  }
+
+  const quoted = m.extendedTextMessage?.contextInfo?.quotedMessage
+  if (quoted?.videoMessage) {
+    const ctx = m.extendedTextMessage.contextInfo
+    return {
+      key: {
+        remoteJid: msg.key.remoteJid,
+        fromMe: false,
+        id: ctx.stanzaId,
+        participant: ctx.participant
+      },
+      message: { videoMessage: quoted.videoMessage }
+    }
+  }
+
+  return null
+}
+
+function normalizeJid(jid = '') {
+  return jid.replace(/:\d+@/, '@').toLowerCase()
+}
+
+function isSelfChat(sock, msg) {
+  const remoteJid = normalizeJid(msg.key?.remoteJid || '')
+  const ownJid = sock.user?.id ? normalizeJid(sock.user.id) : ''
+  const ownLid = sock.user?.lid ? normalizeJid(sock.user.lid) : ''
+  return Boolean(remoteJid && (remoteJid === ownJid || (ownLid && remoteJid === ownLid)))
+}
+
+async function ensureVideoHasAudio(inputBuffer) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-snd-'))
+  const inputPath = path.join(tmpDir, 'input.mp4')
+
+  try {
+    await fs.writeFile(inputPath, inputBuffer)
+
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-select_streams',
+      'a',
+      '-show_entries',
+      'stream=codec_type',
+      '-of',
+      'csv=p=0',
+      inputPath
+    ])
+
+    const hasAudio = stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .some((s) => s === 'audio')
+
+    if (!hasAudio) {
+      throw new Error('Video tidak memiliki audio (wajib ada audio)')
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function trimVideoTo5sWithAudio(inputBuffer) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-trim-'))
+  const inPath = path.join(tmpDir, 'in.mp4')
+  const outPath = path.join(tmpDir, 'out.mp4')
+
+  try {
+    await fs.writeFile(inPath, inputBuffer)
+
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-i',
+      inPath,
+      '-t',
+      '5',
+      '-r',
+      '24',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '28',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      outPath
+    ])
+
+    return await fs.readFile(outPath)
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
 }
 
 async function startBot() {
-    const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
-    const sock = makeWASocket({
-        auth: state,
-        logger: pino({ level: 'silent' })
-    });
+  const { state, saveCreds } = await useMultiFileAuthState('auth')
 
-    sock.ev.on('creds.update', saveCreds);
+  const sock = makeWASocket({
+    auth: state,
+    logger,
+    autoFollowChannel: false,
+    printQRInTerminal: false
+  })
 
-    let pairingRequested = false;
-    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-        if (qr && !sock.authState.creds.registered && !pairingRequested) {
-            pairingRequested = true;
-            try {
-                const code = await sock.requestPairingCode(BOT_NUMBER);
-                console.log('KODE PAIRING WA (8 DIGIT):', code);
-            } catch (e) {
-                console.error('Gagal minta pairing code:', e);
-            }
+  sock.ev.on('creds.update', saveCreds)
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      console.log(await qrcode.toString(qr, { type: 'terminal', small: true }))
+    }
+
+    if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut
+      logger.warn({ statusCode, shouldReconnect }, 'Koneksi WhatsApp tertutup')
+      if (shouldReconnect) {
+        setTimeout(() => startBot(), 3000)
+      }
+    } else if (connection === 'open') {
+      logger.info('Bot WhatsApp terhubung')
+    }
+  })
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return
+
+    for (const msg of messages) {
+      if (!msg?.message) continue
+      const jid = msg.key?.remoteJid
+      if (!jid || jid === 'status@broadcast') continue
+
+      // Pesan dari diri sendiri cuma diproses di self-chat
+      if (msg.key.fromMe && !isSelfChat(sock, msg)) continue
+
+      const text = extractText(msg)
+      const lower = text.toLowerCase()
+
+      if (lower === '!ping') {
+        await sock.sendMessage(jid, { text: 'pong' }, { quoted: msg })
+        continue
+      }
+
+      if (lower === '!sticker' || lower === '!stikeraudio' || lower === '!va') {
+        const targetVideo = getQuotedOrDirectVideo(msg)
+        if (!targetVideo) {
+          await sock.sendMessage(
+            jid,
+            { text: 'Kirim video dengan caption perintah atau reply video yang ingin dijadikan sticker.' },
+            { quoted: msg }
+          )
+          continue
         }
 
-        if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            if (statusCode !== DisconnectReason.loggedOut) {
-                startBot();
-            }
-        } else if (connection === 'open') {
-            console.log('Bot audio WhatsApp sudah terhubung!');
+        await sock.sendMessage(jid, { text: 'Sedang membuat sticker…' }, { quoted: msg })
+
+        try {
+          let rawBuffer = null
+
+          if (typeof downloadVideoForSoundSticker === 'function') {
+            rawBuffer = await downloadVideoForSoundSticker(targetVideo, 'buffer', {}, logger)
+          }
+
+          if (!rawBuffer) {
+            rawBuffer = await downloadMediaMessage(
+              targetVideo,
+              'buffer',
+              {},
+              { logger, reuploadRequest: sock.updateMediaMessage }
+            )
+          }
+
+          if (!rawBuffer || !Buffer.isBuffer(rawBuffer) || rawBuffer.length === 0) {
+            throw new Error('Gagal mengunduh media video')
+          }
+
+          await ensureVideoHasAudio(rawBuffer)
+          const clip5sBuffer = await trimVideoTo5sWithAudio(rawBuffer)
+
+          if (typeof sendVideoAsSoundSticker !== 'function') {
+            throw new Error('Fungsi sendVideoAsSoundSticker tidak ditemukan di @xbibzlibrary/whatsbibz')
+          }
+
+          await sendVideoAsSoundSticker(sock, jid, clip5sBuffer, {
+            quoted: msg,
+            duration: 5,
+            maxDuration: 5,
+            fps: 24,
+            withAudio: true
+          })
+        } catch (err) {
+          logger.error({ err }, 'Gagal membuat sound sticker')
+          await sock.sendMessage(
+            jid,
+            { text: `Gagal membuat sticker: ${err?.message || 'terjadi kesalahan saat memproses video/audio'}` },
+            { quoted: msg }
+          )
         }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-        const msg = messages[0];
-        if (!msg.message || msg.key.fromMe) return;
-
-        const text = (
-            msg.message.conversation ||
-            msg.message.extendedTextMessage?.text ||
-            msg.message.videoMessage?.caption ||
-            ''
-        ).trim();
-
-        const quotedVideo = msg.message.extendedTextMessage?.contextInfo?.quotedMessage?.videoMessage;
-        const directVideo = msg.message.videoMessage;
-        const targetVideo = directVideo || quotedVideo;
-
-        if (text === '!audio') {
-            const audioFile = path.join(__dirname, 'audio', 'sound1.mp3');
-            if (!fs.existsSync(audioFile)) {
-                await sock.sendMessage(msg.key.remoteJid, { text: 'File audio/sound1.mp3 belum ada di repo.' });
-                return;
-            }
-            const opusBuf = await toOpusBuffer(audioFile);
-            await sock.sendMessage(msg.key.remoteJid, {
-                audio: opusBuf,
-                mimetype: 'audio/ogg; codecs=opus',
-                ptt: true
-            }, { quoted: msg });
-        } else if (text === '!stikeraudio' || text === '!va') {
-            let sourcePath = null;
-            let tempInput = null;
-
-            if (targetVideo) {
-                const stream = await downloadContentFromMessage(targetVideo, 'video');
-                const vidBuf = await streamToBuffer(stream);
-                tempInput = path.join('/tmp', `in_${Date.now()}.mp4`);
-                fs.writeFileSync(tempInput, vidBuf);
-                sourcePath = tempInput;
-            } else {
-                const mp4Sample = path.join(__dirname, 'audio', 'sound1.mp4');
-                const mp3Sample = path.join(__dirname, 'audio', 'sound1.mp3');
-                if (fs.existsSync(mp4Sample)) sourcePath = mp4Sample;
-                else if (fs.existsSync(mp3Sample)) sourcePath = mp3Sample;
-            }
-
-            if (!sourcePath) {
-                await sock.sendMessage(msg.key.remoteJid, {
-                    text: 'Kirim/balas video dengan caption !va, atau taruh file audio/sound1.mp3 atau sound1.mp4 di repo.'
-                }, { quoted: msg });
-                return;
-            }
-
-            try {
-                const clipBuf = await toVideoClipBuffer(sourcePath, 5);
-                await sock.sendMessage(msg.key.remoteJid, {
-                    video: clipBuf,
-                    mimetype: 'video/mp4'
-                }, { quoted: msg });
-            } finally {
-                if (tempInput && fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
-            }
-        }
-    });
+      }
+    }
+  })
 }
 
-startBot();
+startBot()
