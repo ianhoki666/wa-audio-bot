@@ -153,7 +153,12 @@ async function startBot() {
   sock.ev.on('creds.update', saveCreds)
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
+    const phoneNumber = (process.env.BOT_NUMBER || '').replace(/\D/g, '')
+
+    if (qr && phoneNumber && !sock.authState?.creds?.registered) {
+      const code = await sock.requestPairingCode(phoneNumber)
+      console.log(`\n=== KODE PAIRING WA: ${code} ===\n`)
+    } else if (qr) {
       console.log(await qrcode.toString(qr, { type: 'terminal', small: true }))
     }
 
@@ -177,7 +182,6 @@ async function startBot() {
       const jid = msg.key?.remoteJid
       if (!jid || jid === 'status@broadcast') continue
 
-      // Pesan dari diri sendiri cuma diproses di self-chat
       if (msg.key.fromMe && !isSelfChat(sock, msg)) continue
 
       const text = extractText(msg)
